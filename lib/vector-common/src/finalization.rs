@@ -3,7 +3,17 @@
 //! as it flows through transforms, being duplicated and merged, and
 //! then report its status when the last copy is delivered or dropped.
 
-use std::{cmp, future::Future, mem, pin::Pin, sync::Arc, task::Poll};
+use std::{
+    cmp,
+    future::Future,
+    mem,
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    task::Poll,
+};
 
 use crossbeam_utils::atomic::AtomicCell;
 use futures::future::FutureExt;
@@ -11,6 +21,26 @@ use tokio::sync::oneshot;
 
 #[cfg(feature = "byte_size_of")]
 use crate::byte_size_of::ByteSizeOf;
+
+/// Set once the pipeline can no longer deliver events. See [`fail_unfinalized_events`].
+static PIPELINE_FAILED: AtomicBool = AtomicBool::new(false);
+
+/// From now on, reports events that are dropped without a status as errored, not delivered.
+///
+/// Call this on a failure that will tear the pipeline down, before reporting the error. Events still
+/// queued between components are then dropped, and an acknowledging source must not treat that as
+/// delivery. This cannot be undone.
+pub fn fail_unfinalized_events() {
+    PIPELINE_FAILED.store(true, Ordering::SeqCst);
+}
+
+/// The status to record for an event finalized with `status`.
+fn recorded_status(status: EventStatus, pipeline_failed: bool) -> EventStatus {
+    match status {
+        EventStatus::Dropped if pipeline_failed => EventStatus::Errored,
+        status => status,
+    }
+}
 
 /// A collection of event finalizers.
 #[derive(Clone, Debug, Default)]
@@ -213,7 +243,10 @@ impl EventFinalizer {
             .status
             .fetch_update(|_| Some(EventStatus::Recorded))
             .unwrap_or_else(|_| unreachable!());
-        self.batch.update_status(status);
+        self.batch.update_status(recorded_status(
+            status,
+            PIPELINE_FAILED.load(Ordering::SeqCst),
+        ));
     }
 }
 
@@ -505,6 +538,25 @@ impl<T: Finalizable> Finalizable for Vec<T> {
 #[cfg(test)]
 mod tests {
     use tokio::sync::oneshot::error::TryRecvError::Empty;
+
+    // Tests the mapping alone, as setting the process-wide flag would affect other tests.
+    #[test]
+    fn dropped_events_are_errored_once_the_pipeline_has_failed() {
+        use super::{EventStatus, recorded_status};
+
+        assert_eq!(
+            recorded_status(EventStatus::Dropped, false),
+            EventStatus::Dropped
+        );
+        assert_eq!(
+            recorded_status(EventStatus::Dropped, true),
+            EventStatus::Errored
+        );
+        assert_eq!(
+            recorded_status(EventStatus::Delivered, true),
+            EventStatus::Delivered
+        );
+    }
 
     use super::*;
 

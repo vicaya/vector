@@ -4,7 +4,7 @@ use async_recursion::async_recursion;
 use tokio::sync::Mutex;
 use tracing::Span;
 use vector_common::{
-    finalization::EventStatus,
+    finalization::{EventStatus, fail_unfinalized_events},
     internal_event::{InternalEventHandle, Registered, register},
 };
 
@@ -136,7 +136,9 @@ where
                             // graceful shutdown does not abandon uncommitted records.
                             vector_common::spawn_in_current_span(async move {
                                 tokio::time::sleep(delay).await;
-                                if let Err(error) = shared.lock().await.commit().await {
+                                let mut writer = shared.lock().await;
+                                if let Err(error) = writer.commit().await {
+                                    fail_unfinalized_events();
                                     error!(message = "Disk buffer commit failed.", %error);
                                 }
                             });
@@ -144,6 +146,7 @@ where
                     })
                 };
                 result.map_err(|e| {
+                    fail_unfinalized_events();
                     // Errors on the I/O path, which is all that flushing touches, are never recoverable.
                     error!("Disk buffer writer has encountered an unrecoverable error.");
 
@@ -223,6 +226,7 @@ fn disk_write_failed<T: Bufferable>(
             Ok(TryWriteOutcome::Dropped)
         }
         error => {
+            fail_unfinalized_events();
             error!("Disk buffer writer has encountered an unrecoverable error.");
             Err(error.into())
         }
