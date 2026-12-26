@@ -832,6 +832,14 @@ where
     /// error.
     #[instrument(skip(self), level = "trace")]
     pub async fn complete_writes(&mut self) -> io::Result<Option<FlushResult>> {
+        // What this returns gets published, which lets the reader send the records and releases
+        // their finalizers. Both require the records to survive power loss, so synchronize first.
+        // Every await comes before the writes are taken, which keeps this cancel safe.
+        if self.writer.handed_off.is_some() {
+            // Flushing first surfaces write errors, which `sync_all` would not report.
+            self.writer.inner.flush().await?;
+            self.writer.get_mut().sync_all().await?;
+        }
         self.writer.complete_writes().await
     }
 
@@ -883,6 +891,12 @@ where
         })
     }
 
+    /// Synchronizes the underlying file to disk.
+    #[cfg(test)]
+    pub async fn sync_all(&mut self) -> io::Result<()> {
+        self.writer.get_mut().sync_all().await
+    }
+
     /// Flushes the writer.
     ///
     /// This flushes both the internal buffered writer and the underlying writer object.
@@ -893,20 +907,8 @@ where
     /// an error variant will be returned describing the error.
     #[instrument(skip(self), level = "debug")]
     pub async fn flush(&mut self) -> io::Result<Option<FlushResult>> {
-        self.writer.flush().await
-    }
-
-    /// Synchronizes the underlying file to disk.
-    ///
-    /// This tries to synchronize both data and metadata.
-    ///
-    /// # Errors
-    ///
-    /// If there is an I/O error while syncing the file, an error variant will be returned
-    /// describing the error.
-    #[instrument(skip(self), level = "debug")]
-    pub async fn sync_all(&mut self) -> io::Result<()> {
-        self.writer.get_mut().sync_all().await
+        self.writer.write_buffered().await?;
+        self.complete_writes().await
     }
 }
 
@@ -2151,11 +2153,8 @@ where
             self.publish_flushed_progress(flush_result.events_flushed, flush_result.bytes_flushed);
         }
 
+        // The data file was synchronized above, so only the ledger is left to flush.
         if self.ledger.should_flush() || force_full_flush {
-            if let Some(writer) = self.writer.as_mut() {
-                writer.sync_all().await?;
-            }
-
             self.ledger.flush()
         } else {
             Ok(())

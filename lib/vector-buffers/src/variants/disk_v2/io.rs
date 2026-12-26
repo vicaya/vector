@@ -179,10 +179,18 @@ impl Filesystem for ProductionFilesystem {
     }
 
     async fn open_file_writable_atomic(&self, path: &Path) -> io::Result<Self::File> {
-        create_writable_file_options(true)
+        let file = create_writable_file_options(true)
             .append(true)
             .open(path)
-            .await
+            .await?;
+
+        // A new file survives power loss only once its directory entry is on disk, too.
+        #[cfg(unix)]
+        if let Some(parent) = path.parent() {
+            tokio::fs::File::open(parent).await?.sync_all().await?;
+        }
+
+        Ok(file)
     }
 
     async fn open_file_readable(&self, path: &Path) -> io::Result<Self::File> {
