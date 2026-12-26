@@ -964,6 +964,20 @@ enum WriterCheckpointScanAction {
     Stop,
 }
 
+/// Reserves space for a whole data file, if possible.
+///
+/// Failing to is not an error: the writer can still use whatever space is left, and refusing to
+/// start on a nearly full disk would also stop the reader from draining the buffer and freeing it.
+async fn reserve_data_file<F: AsyncFile>(file: &F, len: u64) {
+    if let Err(error) = file.reserve(len).await {
+        if error.kind() == io::ErrorKind::Unsupported {
+            debug!(message = "Filesystem cannot reserve space for disk buffer data files.", %error);
+        } else {
+            warn!(message = "Could not reserve space for a disk buffer data file.", %error);
+        }
+    }
+}
+
 /// Writes records to the buffer.
 #[expect(
     clippy::struct_excessive_bools,
@@ -1432,6 +1446,9 @@ where
             .truncate_file(&data_file_path, size)
             .await?;
 
+        // Truncating also released the space reserved beyond the new end.
+        reserve_data_file(writer.writer.get_mut(), self.config.max_data_file_size).await;
+
         writer.current_data_file_size = size;
         self.data_file_size = size;
 
@@ -1828,6 +1845,8 @@ where
                     existing_file_size = data_file_size,
                     "Opened data file for writing."
                 );
+
+                reserve_data_file(&data_file, self.config.max_data_file_size).await;
 
                 // Make sure the file is flushed to disk, especially if we just created it.
                 data_file.sync_all().await?;

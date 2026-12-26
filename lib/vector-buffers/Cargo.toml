@@ -34,6 +34,9 @@ vector-common = { path = "../vector-common", default-features = false, features 
 antithesis_sdk = { workspace = true, optional = true, features = ["full"] }
 serde_json = { workspace = true, optional = true }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+
 [features]
 antithesis-disk-asserts = ["dep:antithesis_sdk", "dep:serde_json"]
 test = []

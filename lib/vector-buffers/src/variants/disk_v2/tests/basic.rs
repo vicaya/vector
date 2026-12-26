@@ -455,3 +455,30 @@ async fn initial_size_correct_with_multievents() {
     })
     .await;
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn data_file_space_is_reserved_without_changing_its_length() {
+    use std::os::unix::fs::MetadataExt as _;
+
+    with_temp_dir(|dir| {
+        let data_dir = dir.to_path_buf();
+
+        async move {
+            let (mut writer, _reader, ledger) =
+                create_default_buffer_v2::<_, SizedRecord>(data_dir).await;
+            writer
+                .write_record(SizedRecord::new(32))
+                .await
+                .expect("write should not fail");
+            writer.flush().await.expect("flush should not fail");
+
+            let metadata = tokio::fs::metadata(ledger.get_current_writer_data_file_path())
+                .await
+                .expect("data file should exist");
+            assert!(metadata.len() < 1024);
+            assert!(metadata.blocks() * 512 >= ledger.config().max_data_file_size);
+        }
+    })
+    .await;
+}

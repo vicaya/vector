@@ -147,6 +147,19 @@ pub trait AsyncFile: AsyncRead + AsyncWrite + Send + Sync {
     /// If an I/O error occurred when attempting to synchronize the file data and metadata to disk,
     /// an error variant will be returned describing the underlying error.
     async fn sync_all(&self) -> io::Result<()>;
+
+    /// Reserves filesystem space for the first `len` bytes of the file, without changing its size,
+    /// so that later appends do not fail because the filesystem has filled up.
+    ///
+    /// Does nothing where this is not supported.
+    ///
+    /// # Errors
+    ///
+    /// If the space cannot be reserved, an error variant will be returned describing the underlying
+    /// error.
+    async fn reserve(&self, _len: u64) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 pub trait ReadableMemoryMap: AsRef<[u8]> + Send + Sync {}
@@ -318,6 +331,26 @@ impl AsyncFile for tokio::fs::File {
 
     async fn sync_all(&self) -> io::Result<()> {
         self.sync_all().await
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn reserve(&self, len: u64) -> io::Result<()> {
+        use std::os::fd::AsRawFd as _;
+
+        let len = libc::off_t::try_from(len).map_err(io::Error::other)?;
+        let file = self.try_clone().await?.into_std().await;
+        tokio::task::spawn_blocking(move || {
+            // SAFETY: `file` owns the descriptor for the whole call, and no memory is passed.
+            let result =
+                unsafe { libc::fallocate(file.as_raw_fd(), libc::FALLOC_FL_KEEP_SIZE, 0, len) };
+            if result == 0 {
+                Ok(())
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        })
+        .await
+        .map_err(io::Error::other)?
     }
 }
 
