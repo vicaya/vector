@@ -179,6 +179,9 @@ pub struct DiskBufferConfig<FS> {
     /// amount of data written since the last flush would be lost.
     pub(crate) flush_interval: Duration,
 
+    /// How long to gather writes before synchronizing them together. Zero synchronizes on every flush.
+    pub(crate) sync_delay: Duration,
+
     /// Filesystem implementation for opening data files.
     ///
     /// We allow parameterizing the filesystem implementation for ease of testing.  The "filesystem"
@@ -199,6 +202,7 @@ where
     pub(crate) max_record_size: Option<usize>,
     pub(crate) write_buffer_size: Option<usize>,
     pub(crate) flush_interval: Option<Duration>,
+    pub(crate) sync_delay: Duration,
     pub(crate) filesystem: FS,
 }
 
@@ -214,6 +218,7 @@ impl DiskBufferConfigBuilder {
             max_record_size: None,
             write_buffer_size: None,
             flush_interval: None,
+            sync_delay: Duration::ZERO,
             filesystem: ProductionFilesystem,
         }
     }
@@ -286,6 +291,12 @@ where
     /// In the event that data had not yet been durably written to disk, and Vector crashed, the
     /// amount of data written since the last flush would be lost.
     ///
+    /// Sets how long to gather writes before synchronizing them together.
+    pub fn sync_delay(mut self, delay: Duration) -> Self {
+        self.sync_delay = delay;
+        self
+    }
+
     /// Defaults to 500ms.
     #[allow(dead_code)]
     pub fn flush_interval(mut self, interval: Duration) -> Self {
@@ -306,6 +317,7 @@ where
         FS2: Filesystem,
     {
         DiskBufferConfigBuilder {
+            sync_delay: self.sync_delay,
             data_dir: self.data_dir,
             max_buffer_size: self.max_buffer_size,
             max_data_file_size: self.max_data_file_size,
@@ -437,6 +449,7 @@ where
             max_record_size,
             write_buffer_size,
             flush_interval,
+            sync_delay: self.sync_delay,
             filesystem,
         })
     }

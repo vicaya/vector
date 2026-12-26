@@ -1014,6 +1014,7 @@ async fn topology_disk_buffer_flushes_on_idle() {
     sink1_outer.buffer = BufferConfig::Single(BufferType::DiskV2 {
         max_size: std::num::NonZeroU64::new(268_435_488).unwrap(),
         when_full: WhenFull::DropNewest,
+        sync_delay_ms: 0,
     });
     config.add_sink_outer("out1", sink1_outer);
 

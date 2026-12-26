@@ -176,6 +176,7 @@ fn disk_buffered_sink(input: &str, sink: ShutdownSink) -> SinkOuter<String> {
     sink.buffer = BufferConfig::Single(BufferType::DiskV2 {
         max_size: NonZeroU64::new(268_435_488).unwrap(),
         when_full: WhenFull::Block,
+        sync_delay_ms: 0,
     });
     sink
 }
@@ -411,6 +412,7 @@ impl HeldShutdownChannels {
         sink.buffer = BufferConfig::Single(BufferType::DiskV2 {
             max_size: NonZeroU64::new(max_size).unwrap(),
             when_full: WhenFull::Block,
+            sync_delay_ms: 0,
         });
         sink
     }

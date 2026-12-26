@@ -1,3 +1,4 @@
+use std::time::Duration;
 use std::{
     fmt,
     num::{NonZeroU64, NonZeroUsize},
@@ -38,7 +39,13 @@ enum BufferTypeKind {
     DiskV2,
 }
 
-const ALL_FIELDS: [&str; 4] = ["type", "max_events", "max_size", "when_full"];
+const ALL_FIELDS: [&str; 5] = [
+    "type",
+    "max_events",
+    "max_size",
+    "when_full",
+    "sync_delay_ms",
+];
 
 struct BufferTypeVisitor;
 
@@ -51,6 +58,7 @@ impl BufferTypeVisitor {
         let mut max_events: Option<NonZeroUsize> = None;
         let mut max_size: Option<NonZeroU64> = None;
         let mut when_full: Option<WhenFull> = None;
+        let mut sync_delay_ms = None;
         while let Some(key) = map.next_key::<String>()? {
             match key.as_str() {
                 "type" => {
@@ -71,6 +79,12 @@ impl BufferTypeVisitor {
                     }
                     max_size = Some(map.next_value()?);
                 }
+                "sync_delay_ms" => {
+                    if sync_delay_ms.is_some() {
+                        return Err(de::Error::duplicate_field("sync_delay_ms"));
+                    }
+                    sync_delay_ms = Some(map.next_value()?);
+                }
                 "when_full" => {
                     if when_full.is_some() {
                         return Err(de::Error::duplicate_field("when_full"));
@@ -86,6 +100,12 @@ impl BufferTypeVisitor {
         let when_full = when_full.unwrap_or_default();
         match kind {
             BufferTypeKind::Memory => {
+                if sync_delay_ms.is_some() {
+                    return Err(de::Error::unknown_field(
+                        "sync_delay_ms",
+                        &["type", "max_events", "max_size", "when_full"],
+                    ));
+                }
                 let size = match (max_events, max_size) {
                     (Some(_), Some(_)) => {
                         return Err(de::Error::unknown_field(
@@ -121,6 +141,7 @@ impl BufferTypeVisitor {
                     ));
                 }
                 Ok(BufferType::DiskV2 {
+                    sync_delay_ms: sync_delay_ms.unwrap_or_default(),
                     max_size: max_size.ok_or_else(|| de::Error::missing_field("max_size"))?,
                     when_full,
                 })
@@ -245,7 +266,7 @@ pub enum BufferType {
     /// This is less performant, but more durable. Data that has been synchronized to disk will not
     /// be lost if Vector is restarted forcefully or crashes.
     ///
-    /// Data is synchronized to disk every 500ms.
+    /// Data is synchronized to disk before it is acknowledged or sent. See `sync_delay_ms`.
     #[configurable(title = "Events are buffered on disk.")]
     #[serde(rename = "disk")]
     DiskV2 {
@@ -260,6 +281,15 @@ pub enum BufferType {
 
         #[serde(default)]
         when_full: WhenFull,
+
+        /// How long, in milliseconds, to gather writes before synchronizing them to disk together.
+        ///
+        /// Events are neither acknowledged nor sent until synchronized, so a longer delay trades
+        /// latency, and more resends after a failure, for throughput with concurrent senders.
+        /// Zero synchronizes after every write.
+        #[serde(default)]
+        #[configurable(metadata(docs::type_unit = "milliseconds"))]
+        sync_delay_ms: u64,
     },
 }
 
@@ -326,9 +356,12 @@ impl BufferType {
             BufferType::DiskV2 {
                 when_full,
                 max_size,
+                sync_delay_ms,
             } => {
                 let data_dir = data_dir.ok_or(BufferBuildError::RequiresDataDir)?;
-                builder.stage(DiskV2Buffer::new(id, data_dir, max_size), when_full);
+                let buffer = DiskV2Buffer::new(id, data_dir, max_size)
+                    .with_sync_delay(Duration::from_millis(sync_delay_ms));
+                builder.stage(buffer, when_full);
             }
         }
 
@@ -487,6 +520,7 @@ mod test {
         let disk = |when_full| BufferType::DiskV2 {
             max_size: NonZeroU64::new(268_435_488).unwrap(),
             when_full,
+            sync_delay_ms: 0,
         };
         let memory_overflow = memory(WhenFull::Overflow);
         let memory_block = memory(WhenFull::Block);
@@ -534,6 +568,27 @@ max_events: 42
 ";
         let error = serde_yaml::from_str::<BufferConfig>(source).unwrap_err();
         assert_eq!(error.to_string(), BUFFER_CONFIG_NO_MATCH_ERR);
+    }
+
+    #[test]
+    fn parse_disk_sync_delay() {
+        check_single_stage(
+            r"
+          type: disk
+          max_size: 268435488
+          sync_delay_ms: 10
+          ",
+            BufferType::DiskV2 {
+                max_size: NonZeroU64::new(268_435_488).unwrap(),
+                when_full: WhenFull::Block,
+                sync_delay_ms: 10,
+            },
+        );
+    }
+
+    #[test]
+    fn parse_memory_rejects_sync_delay() {
+        assert!(serde_yaml::from_str::<BufferConfig>("sync_delay_ms: 10").is_err());
     }
 
     #[test]
@@ -636,6 +691,7 @@ max_events: 42
             BufferType::DiskV2 {
                 max_size: NonZeroU64::new(1024).unwrap(),
                 when_full: WhenFull::Block,
+                sync_delay_ms: 0,
             },
         );
     }

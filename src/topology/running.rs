@@ -1689,6 +1689,7 @@ mod tests {
         BufferConfig::Single(BufferType::DiskV2 {
             max_size: NonZeroU64::new(268_435_488).unwrap(),
             when_full: WhenFull::Block,
+            sync_delay_ms: 0,
         })
     }
 

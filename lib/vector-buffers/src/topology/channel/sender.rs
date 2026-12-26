@@ -124,8 +124,26 @@ where
         match self {
             Self::InMemory(_) => Ok(()),
             Self::DiskV2(writer) => {
+                let shared = Arc::clone(writer);
                 let mut writer = writer.lock().await;
-                writer.flush().await.map_err(|e| {
+                let delay = writer.sync_delay();
+                let result = if delay.is_zero() {
+                    writer.flush().await
+                } else {
+                    writer.schedule_commit().map(|schedule| {
+                        if schedule {
+                            // The task keeps the writer alive until the commit is done, so a
+                            // graceful shutdown does not abandon uncommitted records.
+                            vector_common::spawn_in_current_span(async move {
+                                tokio::time::sleep(delay).await;
+                                if let Err(error) = shared.lock().await.commit().await {
+                                    error!(message = "Disk buffer commit failed.", %error);
+                                }
+                            });
+                        }
+                    })
+                };
+                result.map_err(|e| {
                     // Errors on the I/O path, which is all that flushing touches, are never recoverable.
                     error!("Disk buffer writer has encountered an unrecoverable error.");
 
@@ -472,6 +490,7 @@ mod tests {
             BufferType::DiskV2 {
                 max_size: NonZeroU64::new(268_435_488).unwrap(),
                 when_full: WhenFull::Block,
+                sync_delay_ms: 0,
             },
         ]);
         let data_dir = tempdir().unwrap();

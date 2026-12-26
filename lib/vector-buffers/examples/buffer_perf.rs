@@ -288,6 +288,7 @@ where
             BufferType::DiskV2 {
                 max_size: max_size_bytes,
                 when_full,
+                sync_delay_ms: 0,
             }
         }
         s => panic!(

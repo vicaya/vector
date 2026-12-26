@@ -1,6 +1,6 @@
 use std::{
-    collections::VecDeque,
     cmp::Ordering,
+    collections::VecDeque,
     convert::Infallible as StdInfallible,
     fmt,
     io::{self, ErrorKind},
@@ -9,6 +9,7 @@ use std::{
     num::NonZeroUsize,
     path::Path,
     sync::Arc,
+    time::Duration,
 };
 
 use bytes::BufMut;
@@ -964,6 +965,10 @@ enum WriterCheckpointScanAction {
 }
 
 /// Writes records to the buffer.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent flags, not the states of one machine"
+)]
 #[derive(Debug)]
 pub struct BufferWriter<T, FS>
 where
@@ -982,6 +987,9 @@ where
     /// can still fail, such as when the disk is full. Dropping these marks them as errored.
     pending_finalizers: VecDeque<(u64, FinalizerGuard)>,
     data_file_full: bool,
+    /// Set once a write or sync fails. Nothing written afterwards can be trusted to be durable.
+    failed: bool,
+    commit_scheduled: bool,
     skip_to_next: bool,
     ready_to_write: bool,
     _t: PhantomData<T>,
@@ -1005,6 +1013,8 @@ where
             data_file_full: false,
             unflushed_bytes: 0,
             pending_finalizers: VecDeque::new(),
+            failed: false,
+            commit_scheduled: false,
             skip_to_next: false,
             ready_to_write: false,
             next_record_id,
@@ -1033,6 +1043,37 @@ where
         self.data_file_size += record_size;
         self.unflushed_events += event_count as u64;
         self.unflushed_bytes += record_size;
+    }
+
+    fn check_failed(&self) -> io::Result<()> {
+        if self.failed {
+            return Err(io::Error::other(
+                "an earlier disk buffer write or sync failed",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Stops the writer for good, and reports every unsynchronized record as errored.
+    pub(super) fn fail(&mut self) {
+        self.failed = true;
+        self.pending_finalizers.clear();
+    }
+
+    pub(crate) fn sync_delay(&self) -> Duration {
+        self.config.sync_delay
+    }
+
+    /// Returns whether the caller must schedule a delayed commit, because none is pending.
+    pub(crate) fn schedule_commit(&mut self) -> io::Result<bool> {
+        self.check_failed()?;
+        Ok(!mem::replace(&mut self.commit_scheduled, true))
+    }
+
+    /// Synchronizes and publishes everything written since the last commit.
+    pub(crate) async fn commit(&mut self) -> io::Result<()> {
+        self.commit_scheduled = false;
+        self.flush().await
     }
 
     fn publish_flushed_progress(&mut self, flushed_events: u64, flushed_bytes: u64) {
@@ -1070,9 +1111,10 @@ where
     /// This is cancel safe: writes not yet published are published by the next call or flush.
     async fn publish_completed_writes(&mut self) -> io::Result<()> {
         let flush_result = match self.writer.as_mut() {
-            Some(writer) => writer.complete_writes().await?,
-            None => None,
+            Some(writer) => writer.complete_writes().await,
+            None => Ok(None),
         };
+        let flush_result = flush_result.inspect_err(|_| self.fail())?;
         if let Some(flush_result) = flush_result {
             self.publish_flushed_progress(flush_result.events_flushed, flush_result.bytes_flushed);
         }
@@ -1651,6 +1693,12 @@ where
                 break;
             }
 
+            // The reader cannot free space by reading records not yet committed.
+            if self.unflushed_events > 0 {
+                self.flush_inner(false).await?;
+                continue;
+            }
+
             trace!(
                 total_buffer_size = self.ledger.get_total_buffer_size() + self.unflushed_bytes,
                 max_buffer_size = self.config.max_buffer_size,
@@ -1895,6 +1943,10 @@ where
         // `?`; call `disarm()` or `into_inner()` on the non-error paths.
         let record_finalizers = FinalizerGuard::new(record.take_finalizer_groups());
 
+        // Checked only now: a record dropped with its finalizers still attached counts as
+        // delivered, while the guard reports it as errored.
+        self.check_failed()?;
+
         // Grab the next record ID and attempt to write the record.
         let record_id = self.get_next_record_id();
 
@@ -2014,8 +2066,8 @@ where
             // We always return errors here because flushing the record won't return a recoverable
             // error like `DataFileFull`, as that gets checked during archiving. The guard fires
             // Errored automatically on `?` exit.
-            let bytes_written = writer.flush_record(token).await?;
-            bytes_written
+            let written = writer.flush_record(token).await;
+            written.inspect_err(|_| self.failed = true)?
         } else {
             // The record would not fit given the current size of the buffer, so we need to recover it from the
             // writer and hand it back. This looks a little weird because we want to surface deserialize/decoding
@@ -2105,6 +2157,8 @@ where
                     // Returning the record to `unwritten` on failure marks its finalizers as
                     // errored as it is dropped, so an acknowledging source can send it again.
                     unwritten.next = Some(record);
+                    // The reader cannot free space by reading records not yet committed.
+                    self.flush_inner(false).await?;
                     self.wait_for_reader().await.map_err(|error| match error {
                         WriterError::ReaderClosed { .. } => unwritten.reader_closed(),
                         error => error,
@@ -2142,11 +2196,13 @@ where
         //
         // TODO: Windows has a page cache as well, and macOS _should_, but we should verify this
         // behavior works on those platforms as well.
+        self.check_failed()?;
         let flush_result = if let Some(writer) = self.writer.as_mut() {
-            writer.flush().await?
+            writer.flush().await
         } else {
-            None
+            Ok(None)
         };
+        let flush_result = flush_result.inspect_err(|_| self.fail())?;
 
         if let Some(flush_result) = flush_result {
             // Publish the readable bytes before waking the reader.

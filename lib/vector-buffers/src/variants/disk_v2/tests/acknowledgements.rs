@@ -9,9 +9,7 @@ use vector_common::finalization::{
 use crate::{
     buffer_usage_data::BufferUsageHandle,
     test::{SizedRecord, with_temp_dir},
-    variants::disk_v2::{
-        DiskBufferConfigBuilder, ledger::Ledger, tests::create_default_buffer_v2,
-    },
+    variants::disk_v2::{DiskBufferConfigBuilder, ledger::Ledger, tests::create_default_buffer_v2},
 };
 
 pub(crate) async fn acknowledge(batch: BatchNotifier) {
@@ -101,7 +99,10 @@ async fn writer_does_not_acknowledge_before_write_completes() {
             let (batch, mut receiver) = BatchNotifier::new_with_receiver();
             record.add_batch_notifier(batch);
 
-            writer.write_record(record).await.expect("write should not fail");
+            writer
+                .write_record(record)
+                .await
+                .expect("write should not fail");
             tokio::task::yield_now().await;
             assert_eq!(receiver.try_recv(), Err(TryRecvError::Empty));
 
@@ -124,8 +125,31 @@ async fn writer_dropped_with_unwritten_record_reports_it_as_errored() {
             let (batch, receiver) = BatchNotifier::new_with_receiver();
             record.add_batch_notifier(batch);
 
-            writer.write_record(record).await.expect("write should not fail");
+            writer
+                .write_record(record)
+                .await
+                .expect("write should not fail");
             drop(writer);
+            assert_eq!(receiver.await, BatchStatus::Errored);
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn failed_writer_reports_later_records_as_errored() {
+    with_temp_dir(|dir| {
+        let data_dir = dir.to_path_buf();
+
+        async move {
+            let (mut writer, _reader, _ledger) = create_default_buffer_v2(data_dir).await;
+            writer.fail();
+
+            let mut record = SizedRecord::new(32);
+            let (batch, receiver) = BatchNotifier::new_with_receiver();
+            record.add_batch_notifier(batch);
+
+            assert!(writer.write_record(record).await.is_err());
             assert_eq!(receiver.await, BatchStatus::Errored);
         }
     })

@@ -34,6 +34,7 @@ async fn stream_finish_waits_for_overflow_acknowledgements() {
         BufferType::DiskV2 {
             max_size: NonZeroU64::new(268_435_488).unwrap(),
             when_full: WhenFull::Block,
+            sync_delay_ms: 0,
         },
     ]);
     let (mut tx, rx) = config
@@ -80,6 +81,7 @@ async fn stream_finish_preserves_idle_and_pending_receivers() {
         BufferType::DiskV2 {
             max_size: NonZeroU64::new(268_435_488).unwrap(),
             when_full: WhenFull::Block,
+            sync_delay_ms: 0,
         },
     ] {
         let dir = tempfile::tempdir().unwrap();
@@ -125,6 +127,7 @@ async fn receiver_close_holds_back_unreturned_record_from_overflow_stage() {
         BufferType::DiskV2 {
             max_size: NonZeroU64::new(268_435_488).unwrap(),
             when_full: WhenFull::Block,
+            sync_delay_ms: 0,
         },
     ]);
     let (mut tx, mut rx) = build_sized_buffer(&config, dir.path(), "overflow").await;
@@ -179,6 +182,7 @@ async fn assert_close_completes_read_in_progress(write_second: bool) {
     let config = BufferConfig::Single(BufferType::DiskV2 {
         max_size: NonZeroU64::new(268_435_488).unwrap(),
         when_full: WhenFull::Block,
+        sync_delay_ms: 0,
     });
     let (tx, rx) = build_sized_buffer(&config, dir.path(), "close").await;
     let mut tx = Some(tx);
@@ -545,6 +549,7 @@ async fn in_memory_overflow_to_disk_drops_without_overflowing_on_disconnected_re
         BufferType::DiskV2 {
             max_size: NonZeroU64::new(268_435_488).unwrap(),
             when_full: WhenFull::Block,
+            sync_delay_ms: 0,
         },
     ]);
     let (mut tx, rx) = build_sized_buffer(&config, dir.path(), "overflow-disconnect").await;
@@ -557,4 +562,60 @@ async fn in_memory_overflow_to_disk_drops_without_overflowing_on_disconnected_re
     tx.send(record, None).await.unwrap();
     assert_eq!(receiver.await, BatchStatus::Errored);
     assert_eq!(tx.disk_usage_snapshot().unwrap().event_count, 0);
+}
+
+#[tokio::test]
+async fn disk_group_commit_acknowledges_after_the_sync_delay() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = BufferConfig::Single(BufferType::DiskV2 {
+        max_size: NonZeroU64::new(268_435_488).unwrap(),
+        when_full: WhenFull::Block,
+        sync_delay_ms: 200,
+    });
+    let (mut tx, mut rx) = build_sized_buffer(&config, dir.path(), "group").await;
+
+    let start = Instant::now();
+    let mut receivers = Vec::new();
+    for size in [32, 64] {
+        let mut record = SizedRecord::new(size);
+        let (batch, receiver) = BatchNotifier::new_with_receiver();
+        record.add_batch_notifier(batch);
+        tx.send(record, None).await.unwrap();
+        tx.flush().await.unwrap();
+        receivers.push(receiver);
+    }
+    // Flushing only schedules the commit, so nothing is acknowledged or readable yet.
+    for receiver in &mut receivers {
+        assert!(receiver.try_recv().is_err());
+    }
+    assert_pending!(spawn(rx.next()).poll());
+
+    // One commit covers both records, with no further writes to trigger it.
+    for receiver in receivers {
+        assert_eq!(receiver.await, BatchStatus::Delivered);
+    }
+    assert!(start.elapsed() >= Duration::from_millis(200));
+    assert!(rx.next().await.is_some());
+}
+
+#[tokio::test]
+async fn disk_group_commit_completes_after_the_sender_is_dropped() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = BufferConfig::Single(BufferType::DiskV2 {
+        max_size: NonZeroU64::new(268_435_488).unwrap(),
+        when_full: WhenFull::Block,
+        sync_delay_ms: 100,
+    });
+    let (mut tx, mut rx) = build_sized_buffer(&config, dir.path(), "drop").await;
+
+    let mut record = SizedRecord::new(32);
+    let (batch, receiver) = BatchNotifier::new_with_receiver();
+    record.add_batch_notifier(batch);
+    tx.send(record, None).await.unwrap();
+    tx.flush().await.unwrap();
+    drop(tx);
+
+    assert_eq!(receiver.await, BatchStatus::Delivered);
+    assert!(rx.next().await.is_some());
+    assert!(rx.next().await.is_none());
 }
