@@ -1,4 +1,5 @@
 use std::{
+    collections::VecDeque,
     cmp::Ordering,
     convert::Infallible as StdInfallible,
     fmt,
@@ -294,6 +295,7 @@ pub enum TryWriteOutcome<T> {
 ///
 /// Used in `try_write_record_inner` so that every `?` exit automatically notifies acking sources
 /// to nack / withhold checkpoints for any record that did not reach durable storage.
+#[derive(Debug)]
 struct FinalizerGuard {
     finalizers: EventFinalizerGroups,
     error_on_drop: bool,
@@ -310,7 +312,7 @@ impl FinalizerGuard {
     /// Releases the guard without marking finalizers as errored.
     ///
     /// Call when the record was intentionally dropped (unwritable) or successfully flushed to
-    /// disk — both cases where the upstream source should ack rather than retry.
+    /// the data file — both cases where the upstream source should ack rather than retry.
     fn disarm(mut self) {
         self.error_on_drop = false;
     }
@@ -973,6 +975,10 @@ where
     unflushed_events: u64,
     data_file_size: u64,
     unflushed_bytes: u64,
+    /// Finalizers of records whose writes have not yet completed, oldest first, each with the
+    /// record's event count. A record that is only buffered must not be acknowledged: the write
+    /// can still fail, such as when the disk is full. Dropping these marks them as errored.
+    pending_finalizers: VecDeque<(u64, FinalizerGuard)>,
     data_file_full: bool,
     skip_to_next: bool,
     ready_to_write: bool,
@@ -996,6 +1002,7 @@ where
             data_file_size: 0,
             data_file_full: false,
             unflushed_bytes: 0,
+            pending_finalizers: VecDeque::new(),
             skip_to_next: false,
             ready_to_write: false,
             next_record_id,
@@ -1041,6 +1048,18 @@ where
         self.next_record_id = self
             .ledger
             .publish_writer_progress(flushed_events, flushed_bytes);
+
+        // Writes complete in order, so the completed events belong to the oldest records.
+        let mut remaining = flushed_events;
+        while let Some((events, _)) = self.pending_finalizers.front() {
+            let Some(rest) = remaining.checked_sub(*events) else {
+                break;
+            };
+            remaining = rest;
+            if let Some((_, finalizers)) = self.pending_finalizers.pop_front() {
+                finalizers.disarm();
+            }
+        }
     }
 
     /// Waits for the data file to complete the writes handed to it, then publishes them, which
@@ -1994,9 +2013,6 @@ where
             // error like `DataFileFull`, as that gets checked during archiving. The guard fires
             // Errored automatically on `?` exit.
             let bytes_written = writer.flush_record(token).await?;
-            // The record is now buffered or handed to the data file, which will complete the write
-            // even if this future is dropped; disarm so finalizers resolve as Delivered.
-            record_finalizers.disarm();
             bytes_written
         } else {
             // The record would not fit given the current size of the buffer, so we need to recover it from the
@@ -2020,6 +2036,11 @@ where
         // setting the ledger state to a record ID that we may never have actually written, which
         // could lead to record ID gaps.
         self.track_write(record_events.get(), bytes_written as u64);
+
+        // The record is now buffered or handed to the data file, but neither means it was written.
+        // Hold its finalizers until the write completes.
+        self.pending_finalizers
+            .push_back((record_events.get() as u64, record_finalizers));
 
         // If this write handed any buffered writes to the data file, wait for them and publish
         // them. Waiting only after `track_write` keeps this cancel safe: if this future is dropped

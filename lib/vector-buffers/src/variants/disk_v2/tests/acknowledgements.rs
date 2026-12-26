@@ -1,12 +1,17 @@
 use std::sync::Arc;
 
+use tokio::sync::oneshot::error::TryRecvError;
 use tokio_test::{assert_pending, assert_ready, task::spawn};
-use vector_common::finalization::{BatchNotifier, EventFinalizer, EventStatus};
+use vector_common::finalization::{
+    AddBatchNotifier, BatchNotifier, BatchStatus, EventFinalizer, EventStatus,
+};
 
 use crate::{
     buffer_usage_data::BufferUsageHandle,
-    test::with_temp_dir,
-    variants::disk_v2::{DiskBufferConfigBuilder, ledger::Ledger},
+    test::{SizedRecord, with_temp_dir},
+    variants::disk_v2::{
+        DiskBufferConfigBuilder, ledger::Ledger, tests::create_default_buffer_v2,
+    },
 };
 
 pub(crate) async fn acknowledge(batch: BatchNotifier) {
@@ -79,6 +84,49 @@ async fn ack_wakes_reader() {
 
             assert!(wait_for_writer.is_woken());
             assert_ready!(wait_for_writer.poll());
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn writer_does_not_acknowledge_before_write_completes() {
+    with_temp_dir(|dir| {
+        let data_dir = dir.to_path_buf();
+
+        async move {
+            let (mut writer, _reader, _ledger) = create_default_buffer_v2(data_dir).await;
+
+            let mut record = SizedRecord::new(32);
+            let (batch, mut receiver) = BatchNotifier::new_with_receiver();
+            record.add_batch_notifier(batch);
+
+            writer.write_record(record).await.expect("write should not fail");
+            tokio::task::yield_now().await;
+            assert_eq!(receiver.try_recv(), Err(TryRecvError::Empty));
+
+            writer.flush().await.expect("flush should not fail");
+            assert_eq!(receiver.await, BatchStatus::Delivered);
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn writer_dropped_with_unwritten_record_reports_it_as_errored() {
+    with_temp_dir(|dir| {
+        let data_dir = dir.to_path_buf();
+
+        async move {
+            let (mut writer, _reader, _ledger) = create_default_buffer_v2(data_dir).await;
+
+            let mut record = SizedRecord::new(32);
+            let (batch, receiver) = BatchNotifier::new_with_receiver();
+            record.add_batch_notifier(batch);
+
+            writer.write_record(record).await.expect("write should not fail");
+            drop(writer);
+            assert_eq!(receiver.await, BatchStatus::Errored);
         }
     })
     .await;
