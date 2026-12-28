@@ -1,21 +1,22 @@
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, atomic::Ordering},
 };
 
-use futures::{Future, FutureExt, future};
+use futures::{Future, FutureExt, StreamExt, future};
 use metrics::Gauge;
 use snafu::Snafu;
 use stream_cancel::Trigger;
 use tokio::{
     sync::{mpsc, watch},
-    time::{Duration, Instant, interval, sleep_until},
+    time::{Duration, Instant, interval, sleep_until, timeout_at},
 };
 use tracing::Instrument;
 use vector_lib::{
     buffers::{BufferConfig, topology::channel::BufferSender, wait_for_disk_buffer_lock_release},
     extra_context::ExtraContext,
+    finalization::{EventStatus, Finalizable},
     gauge,
     internal_event::GaugeName,
     internal_event::emit,
@@ -70,6 +71,10 @@ pub struct RunningTopology {
     component_type_names: HashMap<ComponentKey, String>,
     source_tasks: HashMap<ComponentKey, TaskHandle>,
     tasks: HashMap<ComponentKey, TaskHandle>,
+    /// Replaced sinks that have yet to be given somewhere to hand over their queued events.
+    stranded_sinks: Vec<(ComponentKey, TaskHandle)>,
+    /// Replaced sinks that are still finishing. Shutdown waits for these too.
+    draining_sinks: Vec<(ComponentKey, TaskHandle)>,
     shutdown_coordinator: SourceShutdownCoordinator,
     detach_triggers: HashMap<ComponentKey, DisabledTrigger>,
     pub(crate) config: Config,
@@ -88,6 +93,9 @@ pub struct RunningTopology {
 
 /// How long each wait for disk buffer locks can delay a reload.
 const DISK_BUFFER_LOCK_RELEASE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long a reload waits for a sink to finish its in-flight requests before going on without it.
+const STUCK_SINK_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 5 } else { 30 });
 
 /// Waits briefly for the lock of each disk buffer of the given sinks.
 ///
@@ -125,6 +133,8 @@ impl RunningTopology {
             detach_triggers: HashMap::new(),
             source_tasks: HashMap::new(),
             tasks: HashMap::new(),
+            stranded_sinks: Vec::new(),
+            draining_sinks: Vec::new(),
             abort_tx,
             watch: watch::channel(TapResource::default()),
             graceful_shutdown_duration: config.graceful_shutdown_duration,
@@ -203,7 +213,8 @@ impl RunningTopology {
 
         // We need to give some time to the sources to gracefully shutdown, so
         // we will merge them with other tasks.
-        for (key, task) in self.tasks.into_iter().chain(self.source_tasks) {
+        let tasks = self.tasks.into_iter().chain(self.source_tasks);
+        for (key, task) in tasks.chain(self.draining_sinks) {
             let task = task.map(map_closure).shared();
 
             wait_handles.push(task.clone());
@@ -388,6 +399,7 @@ impl RunningTopology {
             {
                 self.connect_diff(&diff, &mut new_pieces);
                 self.spawn_diff(&diff, new_pieces);
+                self.drain_stranded_sinks();
                 let previous_disk_buffer_paths = referenced_disk_buffer_directories(&self.config);
                 self.orphaned_disk_buffer_scanner
                     .scan(&new_config, previous_disk_buffer_paths);
@@ -422,6 +434,7 @@ impl RunningTopology {
         {
             self.connect_diff(&diff, &mut new_pieces);
             self.spawn_diff(&diff, new_pieces);
+            self.drain_stranded_sinks();
             self.orphaned_disk_buffer_scanner
                 .scan(&self.config, HashSet::new());
             // `self.config` still holds the old config on the rollback path, so
@@ -644,7 +657,8 @@ impl RunningTopology {
         let conflicting_sinks = conflicts
             .into_iter()
             .filter(|&(existing_sink, _)| existing_sink)
-            .map(|(_, key)| key.clone());
+            .map(|(_, key)| key.clone())
+            .collect::<HashSet<_>>();
 
         // For any sink whose buffer configuration didn't change, we can reuse their buffer.
         let reuse_buffers = diff
@@ -688,7 +702,10 @@ impl RunningTopology {
             .cloned()
             .collect::<HashSet<_>>();
 
+        // Sinks that hold a port or other resource that a new component needs.
+        let resource_holders = conflicting_sinks.clone();
         let wait_for_sinks = conflicting_sinks
+            .into_iter()
             .chain(reuse_buffers.iter().cloned())
             .chain(changed_disk_buffer_sinks.iter().cloned())
             .collect::<HashSet<_>>();
@@ -742,6 +759,7 @@ impl RunningTopology {
         // After that, for any changed sinks, we temporarily detach their inputs (not remove) so
         // they can naturally shutdown and allow us to recover their buffers if possible.
         let mut buffer_tx = HashMap::new();
+        let mut ack_freezes = HashMap::new();
 
         let sinks_to_change = diff
             .sinks
@@ -786,6 +804,14 @@ impl RunningTopology {
                     .into_inner()
                     .cancel();
 
+                if let Some(frozen) = self
+                    .inputs
+                    .get(key)
+                    .and_then(BufferSender::disk_ack_freeze_handle)
+                {
+                    ack_freezes.insert((*key).clone(), frozen);
+                }
+
                 if reuse_buffers.contains(key) {
                     // We explicitly clone the input side of the buffer and store it so we don't lose
                     // it when we remove the inputs below.
@@ -820,11 +846,49 @@ impl RunningTopology {
         }
 
         let mut buffers = HashMap::<ComponentKey, BuiltBuffer>::new();
+        let stuck_deadline = Instant::now() + STUCK_SINK_TIMEOUT;
         for key in &sinks_to_change {
             if wait_for_sinks.contains(key) {
-                let previous = self.tasks.remove(key).unwrap();
+                let mut previous = self.tasks.remove(key).unwrap();
                 debug!(message = "Waiting for sink to shutdown.", component_id = %key);
-                let buffer = previous.await.unwrap().unwrap();
+                // Going on without the sink is only safe if nothing it holds can be lost, and the
+                // replacement needs nothing that only the old sink can release.
+                let memory_only =
+                    sink_buffer(&self.config, key).is_some_and(|b| !b.has_disk_stage());
+                let frozen = ack_freezes.get(*key);
+                let can_go_on = frozen.is_some()
+                    || (memory_only
+                        && reuse_buffers.contains(key)
+                        && !resource_holders.contains(key));
+                let result = if !can_go_on {
+                    previous.await
+                } else if let Ok(result) = timeout_at(stuck_deadline, &mut previous).await {
+                    result
+                } else if let Some(frozen) = frozen {
+                    warn!(
+                        message = "Sink did not finish in time. Stopping it; unacknowledged events \
+                                   stay in its disk buffer and will be sent again.",
+                        component_id = %key,
+                    );
+                    // Freeze first: dropping the sink's requests must not acknowledge them.
+                    frozen.store(true, Ordering::SeqCst);
+                    previous.abort();
+                    _ = previous.await;
+                    // Release the old writer, so that the buffer can be opened again.
+                    buffer_tx.remove(*key);
+                    continue;
+                } else {
+                    warn!(
+                        message = "Sink did not finish in time. Starting its replacement with a new \
+                                   buffer; the old sink keeps running until it has sent its \
+                                   requests, then hands over its queued events.",
+                        component_id = %key,
+                    );
+                    buffer_tx.remove(*key);
+                    self.stranded_sinks.push(((*key).clone(), previous));
+                    continue;
+                };
+                let buffer = result.unwrap().unwrap();
 
                 if reuse_buffers.contains(key) {
                     // We clone instead of removing here because otherwise the input will be
@@ -1096,6 +1160,36 @@ impl RunningTopology {
             .detach_triggers
             .remove(key)
             .map(|trigger| self.detach_triggers.insert(key.clone(), trigger.into()));
+    }
+
+    /// Lets each sink that a reload went on without finish in the background, then moves the
+    /// events still queued for it to its replacement.
+    fn drain_stranded_sinks(&mut self) {
+        self.draining_sinks.retain(|(_, task)| !task.is_finished());
+        for (key, previous) in std::mem::take(&mut self.stranded_sinks) {
+            let Some(tx) = self.inputs.get(&key) else {
+                self.draining_sinks.push((key, previous));
+                continue;
+            };
+            let mut tx = tx.clone();
+            let task = tokio::spawn(async move {
+                let output = previous.await.expect("sink task panicked")?;
+                let TaskOutput::Sink(mut rx) = output else {
+                    unreachable!("sink tasks return their receiver");
+                };
+                while let Some(events) = rx.next().await {
+                    let mut copy = events.clone();
+                    if tx.send(events, None).await.is_err() || tx.flush().await.is_err() {
+                        // Never report events that could not be handed over as delivered.
+                        copy.take_finalizers().update_status(EventStatus::Errored);
+                        error!("Failed to hand over events from a replaced sink.");
+                        break;
+                    }
+                }
+                Ok(TaskOutput::Sink(rx))
+            });
+            self.draining_sinks.push((key, task));
+        }
     }
 
     fn remove_outputs(&mut self, key: &ComponentKey) {

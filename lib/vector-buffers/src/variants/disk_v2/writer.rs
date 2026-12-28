@@ -9,6 +9,7 @@ use std::{
     num::NonZeroUsize,
     path::Path,
     sync::Arc,
+    sync::atomic::AtomicBool,
     time::Duration,
 };
 
@@ -1072,6 +1073,13 @@ where
     pub(super) fn fail(&mut self) {
         self.failed = true;
         self.pending_finalizers.clear();
+    }
+
+    pub(crate) fn ack_freeze_handle(&self) -> Arc<AtomicBool>
+    where
+        FS: 'static,
+    {
+        self.ledger.ack_freeze_handle()
     }
 
     pub(crate) fn sync_delay(&self) -> Duration {

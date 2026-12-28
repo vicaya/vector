@@ -13,6 +13,7 @@ use vector_lib::{
     config::ComponentKey,
     event::{Event, EventContainer, LogEvent},
     extra_context::ExtraContext,
+    lookup::event_path,
 };
 
 use crate::{
@@ -29,7 +30,7 @@ use crate::{
     test_util::{
         self,
         addr::next_addr,
-        mock::{basic_sink, oneshot_sink},
+        mock::{basic_sink, basic_sink_with_data, basic_source, oneshot_sink},
         start_topology, wait_for_tcp,
     },
     topology::ReloadError::*,
@@ -719,4 +720,103 @@ async fn reload_sink_test(
         () = wait_for_tcp(new_address) => {},
         _ = crash_stream.next() => panic!(),
     }
+}
+
+/// Reloads a sink that is stuck sending, and returns the messages that reached either the old or
+/// the new destination, out of the three sent before the reload and one sent after it.
+async fn reload_stuck_sink(buffer: BufferConfig) -> Vec<String> {
+    test_util::trace_init();
+
+    let data_dir = tempfile::tempdir().unwrap();
+    let (mut source_tx, source) = basic_source();
+    // Nothing reads from the old sink for now, so it gets stuck once its channel is full.
+    let (old_rx, old_sink) = basic_sink_with_data(1, "old");
+    let (new_rx, new_sink) = basic_sink_with_data(10, "new");
+
+    let sink_key = ComponentKey::from("out");
+    let mut old_config = Config::builder();
+    old_config.global.data_dir = Some(data_dir.path().to_path_buf());
+    old_config.add_source("in", source);
+    old_config.add_sink("out", &["in"], old_sink);
+    old_config.sinks[&sink_key].buffer = buffer.clone();
+
+    let mut new_config = old_config.clone();
+    new_config.add_sink("out", &["in"], new_sink);
+    new_config.sinks[&sink_key].buffer = buffer;
+    // The mock sink is only healthy once running, which is after the reload health check.
+    new_config.sinks[&sink_key].healthcheck.enabled = false;
+
+    let (mut topology, _crash) = start_topology(old_config.build().unwrap(), false).await;
+    for message in ["one", "two", "three"] {
+        source_tx
+            .send_event(Event::Log(LogEvent::from(message)))
+            .await
+            .unwrap();
+    }
+    // Let the old sink take what it can.
+    sleep(Duration::from_millis(500)).await;
+
+    tokio::time::timeout(
+        Duration::from_secs(15),
+        topology.reload_config_and_respawn(new_config.build().unwrap(), ExtraContext::default()),
+    )
+    .await
+    .expect("reload should not wait forever for a stuck sink")
+    .unwrap();
+
+    source_tx
+        .send_event(Event::Log(LogEvent::from("four")))
+        .await
+        .unwrap();
+
+    // The old destination comes back only after the new one has received what it can.
+    let mut new_rx = Box::pin(new_rx);
+    let mut received = messages(&mut new_rx).await;
+    received.extend(messages(&mut Box::pin(old_rx)).await);
+    received.extend(messages(&mut new_rx).await);
+
+    tokio::time::timeout(Duration::from_secs(10), topology.stop())
+        .await
+        .expect("topology should stop");
+    received
+}
+
+async fn messages(
+    items: &mut (impl futures::Stream<Item = vector_lib::source_sender::SourceSenderItem> + Unpin),
+) -> Vec<String> {
+    let mut messages = Vec::new();
+    while let Ok(Some(item)) = tokio::time::timeout(Duration::from_secs(1), items.next()).await {
+        messages.extend(item.events.into_events().map(|event| {
+            event
+                .into_log()
+                .get(event_path!("message"))
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        }));
+    }
+    messages
+}
+
+fn assert_all_received(received: &[String]) {
+    for message in ["one", "two", "three", "four"] {
+        assert!(received.iter().any(|m| m == message), "{received:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn topology_reload_replaces_stuck_sink_with_memory_buffer() {
+    assert_all_received(&reload_stuck_sink(BufferConfig::default()).await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn topology_reload_replaces_stuck_sink_with_disk_buffer() {
+    let received = reload_stuck_sink(BufferConfig::Single(BufferType::DiskV2 {
+        max_size: NonZeroU64::new(268_435_488).unwrap(),
+        when_full: WhenFull::Block,
+        sync_delay_ms: 0,
+    }))
+    .await;
+
+    assert_all_received(&received);
 }

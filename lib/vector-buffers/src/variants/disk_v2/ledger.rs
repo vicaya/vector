@@ -297,6 +297,8 @@ where
     reader_closed: AtomicBool,
     // Number of pending record acknowledgements that have yeet to be consumed by the reader.
     pending_acks: AtomicU64,
+    /// Set to stop applying acknowledgements, so that unacknowledged records are read again.
+    acks_frozen: Arc<AtomicBool>,
     // The file ID offset of the reader past the acknowledged reader file ID.
     unacked_reader_file_id_offset: AtomicU16,
     // Runtime-only coordination and durable-boundary state for stale data file cleanup.
@@ -875,6 +877,7 @@ where
             writer_done: AtomicBool::new(false),
             reader_closed: AtomicBool::new(false),
             pending_acks: AtomicU64::new(0),
+            acks_frozen: Arc::default(),
             unacked_reader_file_id_offset: AtomicU16::new(0),
             data_file_cleanup: DataFileCleanupState::new(cleanup_reader_file_id),
             last_flush: AtomicCell::new(Instant::now()),
@@ -899,11 +902,20 @@ where
     /// The task holds only a weak reference so that dropping the last buffer handle releases the
     /// ledger, and its lock file, immediately instead of whenever the task next gets polled.
     #[must_use]
+    /// A flag that, once set, stops acknowledgements from being applied.
+    pub(super) fn ack_freeze_handle(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.acks_frozen)
+    }
+
     pub(super) fn spawn_finalizer(self: &Arc<Self>) -> OrderedFinalizer<u64> {
         let (finalizer, mut stream) = OrderedFinalizer::new(None);
         let ledger = Arc::downgrade(self);
+        let frozen = self.ack_freeze_handle();
         vector_common::spawn_in_current_span(async move {
             while let Some((_status, amount)) = stream.next().await {
+                if frozen.load(Ordering::SeqCst) {
+                    continue;
+                }
                 let Some(ledger) = ledger.upgrade() else {
                     break;
                 };

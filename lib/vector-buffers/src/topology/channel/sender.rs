@@ -1,4 +1,7 @@
-use std::{sync::Arc, time::Instant};
+use std::{
+    sync::{Arc, atomic::AtomicBool},
+    time::Instant,
+};
 
 use async_recursion::async_recursion;
 use tokio::sync::Mutex;
@@ -22,8 +25,12 @@ pub enum SenderAdapter<T: Bufferable> {
     /// The in-memory channel buffer.
     InMemory(LimitedSender<T>),
 
-    /// The disk v2 buffer.
-    DiskV2(Arc<Mutex<disk_v2::BufferWriter<T, ProductionFilesystem>>>),
+    /// The disk v2 buffer, and the flag that freezes its acknowledgements. The flag is kept here
+    /// so that setting it never waits for a writer that is blocked.
+    DiskV2(
+        Arc<Mutex<disk_v2::BufferWriter<T, ProductionFilesystem>>>,
+        Arc<AtomicBool>,
+    ),
 }
 
 impl<T: Bufferable> From<LimitedSender<T>> for SenderAdapter<T> {
@@ -34,7 +41,8 @@ impl<T: Bufferable> From<LimitedSender<T>> for SenderAdapter<T> {
 
 impl<T: Bufferable> From<disk_v2::BufferWriter<T, ProductionFilesystem>> for SenderAdapter<T> {
     fn from(v: disk_v2::BufferWriter<T, ProductionFilesystem>) -> Self {
-        Self::DiskV2(Arc::new(Mutex::new(v)))
+        let frozen = v.ack_freeze_handle();
+        Self::DiskV2(Arc::new(Mutex::new(v)), frozen)
     }
 }
 
@@ -54,7 +62,7 @@ where
     pub(crate) fn requires_encodable_items(&self) -> bool {
         match self {
             Self::InMemory(_) => false,
-            Self::DiskV2(_) => true,
+            Self::DiskV2(..) => true,
         }
     }
 
@@ -68,7 +76,7 @@ where
                     item.take_finalizers().update_status(EventStatus::Errored);
                     SendError(()).into()
                 }),
-            Self::DiskV2(writer) => {
+            Self::DiskV2(writer, _) => {
                 let mut writer = writer.lock().await;
                 let Some(item) = filter_disk_item(&writer, item) else {
                     return Ok(TryWriteOutcome::Dropped);
@@ -98,7 +106,7 @@ where
                     Ok(TryWriteOutcome::Dropped)
                 }
             },
-            Self::DiskV2(writer) => {
+            Self::DiskV2(writer, _) => {
                 let mut writer = writer.lock().await;
 
                 // Filtering here is unconditional and independent of current occupancy.
@@ -123,7 +131,7 @@ where
     pub(crate) async fn flush(&mut self) -> crate::Result<()> {
         match self {
             Self::InMemory(_) => Ok(()),
-            Self::DiskV2(writer) => {
+            Self::DiskV2(writer, _) => {
                 let shared = Arc::clone(writer);
                 let mut writer = writer.lock().await;
                 let delay = writer.sync_delay();
@@ -160,7 +168,7 @@ where
     pub fn capacity(&self) -> Option<usize> {
         match self {
             Self::InMemory(tx) => Some(tx.available_capacity()),
-            Self::DiskV2(_) => None,
+            Self::DiskV2(..) => None,
         }
     }
 
@@ -170,7 +178,7 @@ where
                 event_count: 0,
                 byte_size: 0,
             }),
-            Self::DiskV2(writer) => writer.try_lock().ok().map(|writer| writer.usage_snapshot()),
+            Self::DiskV2(writer, _) => writer.try_lock().ok().map(|writer| writer.usage_snapshot()),
         }
     }
 }
@@ -333,6 +341,19 @@ impl<T: Bufferable> BufferSender<T> {
     pub fn switch_to_overflow(&mut self, overflow: BufferSender<T>) {
         self.overflow = Some(Box::new(overflow));
         self.when_full = WhenFull::Overflow;
+    }
+
+    /// Returns the flag that stops a disk buffer from applying acknowledgements, so that records
+    /// not yet acknowledged are read again when the buffer is next opened.
+    ///
+    /// Returns `None` unless the buffer is a single disk stage: abandoning a consumer is only safe
+    /// when nothing it holds lives in memory alone.
+    #[must_use]
+    pub fn disk_ack_freeze_handle(&self) -> Option<Arc<AtomicBool>> {
+        match (&self.base, &self.overflow) {
+            (SenderAdapter::DiskV2(_, frozen), None) => Some(Arc::clone(frozen)),
+            _ => None,
+        }
     }
 
     /// Configures this sender to instrument the items passing through it.
@@ -508,7 +529,7 @@ mod tests {
             .unwrap();
         let overflow = sender.overflow.as_ref().unwrap();
         let writer = match &overflow.base {
-            SenderAdapter::DiskV2(writer) => writer,
+            SenderAdapter::DiskV2(writer, _) => writer,
             SenderAdapter::InMemory(_) => unreachable!(),
         };
         let _guard = writer.lock().await;
